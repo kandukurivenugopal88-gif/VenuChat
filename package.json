@@ -2,7 +2,7 @@
   "name": "venuchat",
   "version": "1.0.0",
   "private": true,
-  "description": "A real-time one-to-one chat application built with Express, Socket.IO, and SQLite.",
+  "description": "A real-time one-to-one chat application built with Express, Socket.IO, and PostgreSQL.",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
@@ -15,7 +15,6 @@
   },
   "dependencies": {
     "bcryptjs": "^3.0.2",
-    "better-sqlite3": "^12.2.0",
     "dotenv": "^16.5.0",
     "express": "^5.1.0",
     "express-session": "^1.18.2",

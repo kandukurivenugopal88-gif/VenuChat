@@ -1,14 +1,12 @@
 require("dotenv").config();
 
 const http = require("node:http");
-const path = require("node:path");
 const { createApp } = require("./app");
 const { bootstrapAdmin } = require("./admin");
-const { createDatabase } = require("./db");
+const { createDatabase, initDatabase } = require("./db");
 const { createSocketServer } = require("./socket");
 
 const port = Number(process.env.PORT || 3000);
-const databasePath = process.env.DB_PATH || path.resolve(__dirname, "..", "data", "venuchat.sqlite");
 
 if (!Number.isInteger(port) || port < 1 || port > 65535) {
   throw new Error("PORT must be a valid TCP port.");
@@ -18,41 +16,73 @@ if (process.env.NODE_ENV === "production" && !process.env.SESSION_SECRET) {
   throw new Error("Set SESSION_SECRET before starting VenuChat in production.");
 }
 
-const db = createDatabase(databasePath);
-const { app, sessionMiddleware, sessionStore } = createApp(db);
-app.set("trust proxy", 1);
-const httpServer = http.createServer(app);
-const io = createSocketServer(httpServer, db, sessionMiddleware);
-app.locals.getOnlineUserCount = io.getOnlineUserCount;
-app.locals.disconnectUser = (userId) => {
-  const room = `user:${userId}`;
-  io.to(room).emit("auth:revoked");
-  io.in(room).disconnectSockets(true);
-};
-app.locals.deleteMessage = (messageId, conversationId) => {
-  io.to(`conversation:${conversationId}`).emit("message:deleted", { messageId });
-};
-app.locals.deleteConversation = (conversationId) => {
-  io.to(`conversation:${conversationId}`).emit("conversation:deleted", { conversationId });
-};
-const cleanupTimer = setInterval(() => sessionStore.clearExpiredSessions(), 60 * 60 * 1000);
-cleanupTimer.unref();
+const pool = createDatabase(process.env.DATABASE_URL);
+let httpServer;
+let io;
+let cleanupTimer;
 
-bootstrapAdmin(db).then(() => {
+async function start() {
+  await initDatabase(pool);
+
+  const { app, sessionMiddleware, sessionStore } = createApp(pool);
+  app.set("trust proxy", 1);
+
+  httpServer = http.createServer(app);
+  io = createSocketServer(httpServer, pool, sessionMiddleware);
+
+  app.locals.getOnlineUserCount = io.getOnlineUserCount;
+  app.locals.disconnectUser = (userId) => {
+    const room = `user:${userId}`;
+    io.to(room).emit("auth:revoked");
+    io.in(room).disconnectSockets(true);
+  };
+  app.locals.deleteMessage = (messageId, conversationId) => {
+    io.to(`conversation:${conversationId}`).emit("message:deleted", { messageId });
+  };
+  app.locals.deleteConversation = (conversationId) => {
+    io.to(`conversation:${conversationId}`).emit("conversation:deleted", { conversationId });
+  };
+
+  cleanupTimer = setInterval(() => {
+    Promise.resolve(sessionStore.clearExpiredSessions()).catch((err) => {
+      console.error("Failed to clear expired sessions:", err);
+    });
+  }, 60 * 60 * 1000);
+  cleanupTimer.unref();
+
+  await bootstrapAdmin(pool);
+
   httpServer.listen(port, () => {
     console.log(`VenuChat is running at http://localhost:${port}`);
   });
-}).catch((error) => {
-  console.error("Could not provision the admin account:", error.message);
-  db.close();
+}
+
+start().catch(async (error) => {
+  console.error("Failed to start VenuChat:", error.message);
+  if (cleanupTimer) clearInterval(cleanupTimer);
+  try {
+    await pool.end();
+  } catch (poolErr) {
+    console.error("Failed to close PostgreSQL pool:", poolErr);
+  }
   process.exitCode = 1;
 });
 
-function shutdown() {
-  io.close(() => {
-    db.close();
-    process.exit(0);
-  });
+async function shutdown() {
+  if (cleanupTimer) clearInterval(cleanupTimer);
+
+  if (io) {
+    await new Promise((resolve) => io.close(resolve));
+  } else if (httpServer) {
+    await new Promise((resolve) => httpServer.close(resolve));
+  }
+
+  try {
+    await pool.end();
+  } catch (err) {
+    console.error("Error closing PostgreSQL pool:", err);
+  }
+  process.exit(0);
 }
 
 process.on("SIGINT", shutdown);

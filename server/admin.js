@@ -2,7 +2,7 @@ const bcrypt = require("bcryptjs");
 
 const USERNAME_PATTERN = /^[a-zA-Z0-9_]{3,24}$/;
 
-async function provisionAdmin(db, rawUsername, password) {
+async function provisionAdmin(pool, rawUsername, password) {
   const username = typeof rawUsername === "string" ? rawUsername.trim().toLowerCase() : "";
   if (!USERNAME_PATTERN.test(username)) {
     throw new Error("ADMIN_USERNAME must be 3-24 letters, numbers, or underscores.");
@@ -11,25 +11,44 @@ async function provisionAdmin(db, rawUsername, password) {
     throw new Error("ADMIN_PASSWORD must be at least 10 characters and no more than 72 bytes.");
   }
 
-  const existing = db.prepare("SELECT id FROM users WHERE username = ?").get(username);
-  if (existing) {
-    const promote = db.transaction(() => {
-      db.prepare("UPDATE users SET role = 'admin', is_active = 1 WHERE id = ?").run(existing.id);
-      db.prepare("DELETE FROM sessions WHERE user_id = ?").run(existing.id);
-    });
-    promote();
-    return { userId: existing.id, created: false };
+  const { rows: existingRows } = await pool.query(
+    "SELECT id FROM users WHERE LOWER(username) = $1",
+    [username]
+  );
+
+  if (existingRows.length > 0) {
+    const userId = existingRows[0].id;
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      await client.query(
+        "UPDATE users SET role = 'admin', is_active = 1 WHERE id = $1",
+        [userId]
+      );
+      await client.query("DELETE FROM sessions WHERE user_id = $1", [userId]);
+      await client.query("COMMIT");
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    } finally {
+      client.release();
+    }
+    return { userId, created: false };
   }
 
   const passwordHash = await bcrypt.hash(password, 12);
-  const result = db.prepare(`
-    INSERT INTO users (username, display_name, password_hash, role)
-    VALUES (?, ?, ?, 'admin')
-  `).run(username, username, passwordHash);
-  return { userId: Number(result.lastInsertRowid), created: true };
+  const { rows: insertedRows } = await pool.query(
+    `
+      INSERT INTO users (username, display_name, password_hash, role)
+      VALUES ($1, $2, $3, 'admin')
+      RETURNING id
+    `,
+    [username, username, passwordHash]
+  );
+  return { userId: Number(insertedRows[0].id), created: true };
 }
 
-async function bootstrapAdmin(db) {
+async function bootstrapAdmin(pool) {
   const username = process.env.ADMIN_USERNAME;
   const password = process.env.ADMIN_PASSWORD;
   if (!username && !password) return null;
@@ -37,7 +56,7 @@ async function bootstrapAdmin(db) {
     throw new Error("Set both ADMIN_USERNAME and ADMIN_PASSWORD to provision the initial admin.");
   }
 
-  const result = await provisionAdmin(db, username, password);
+  const result = await provisionAdmin(pool, username, password);
   console.log(`Admin account ${result.created ? "created" : "enabled"}: ${username.trim().toLowerCase()}`);
   return result;
 }

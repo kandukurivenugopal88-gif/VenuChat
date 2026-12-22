@@ -20,6 +20,7 @@ if (process.env.NODE_ENV === "production" && !process.env.SESSION_SECRET) {
 
 const db = createDatabase(databasePath);
 const { app, sessionMiddleware, sessionStore } = createApp(db);
+app.set("trust proxy", 1);
 const httpServer = http.createServer(app);
 const io = createSocketServer(httpServer, db, sessionMiddleware);
 app.locals.getOnlineUserCount = io.getOnlineUserCount;

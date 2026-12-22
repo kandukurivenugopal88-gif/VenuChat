@@ -1,32 +1,51 @@
-const fs = require("node:fs");
-const path = require("node:path");
-const Database = require("better-sqlite3");
+const { Pool } = require("pg");
 const session = require("express-session");
 
-function createDatabase(databasePath) {
-  const resolvedPath = path.resolve(databasePath);
-  fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
+function createDatabase(connectionString = process.env.DATABASE_URL) {
+  if (!connectionString) {
+    throw new Error("DATABASE_URL is required to connect to PostgreSQL.");
+  }
 
-  const db = new Database(resolvedPath);
-  db.pragma("foreign_keys = ON");
-  db.pragma("journal_mode = WAL");
-  db.pragma("busy_timeout = 5000");
-  db.exec(`
+  const useSsl =
+    !/localhost|127\.0\.0\.1/.test(connectionString) ||
+    /sslmode=require/i.test(connectionString);
+
+  const pool = new Pool({
+    connectionString,
+    ssl: useSsl ? { rejectUnauthorized: false } : false,
+  });
+
+  pool.on("error", (err) => {
+    console.error("Unexpected PostgreSQL pool error:", err);
+  });
+
+  return pool;
+}
+
+async function initDatabase(pool) {
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      id SERIAL PRIMARY KEY,
+      username TEXT NOT NULL,
       display_name TEXT NOT NULL,
       password_hash TEXT NOT NULL,
       role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin')),
       is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1)),
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       email TEXT,
       email_verified INTEGER NOT NULL DEFAULT 1 CHECK (email_verified IN (0, 1))
     );
 
+    CREATE UNIQUE INDEX IF NOT EXISTS users_by_username_lower
+      ON users (LOWER(username));
+
+    CREATE UNIQUE INDEX IF NOT EXISTS users_by_email_lower
+      ON users (LOWER(email))
+      WHERE email IS NOT NULL;
+
     CREATE TABLE IF NOT EXISTS conversations (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      id SERIAL PRIMARY KEY,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
     CREATE TABLE IF NOT EXISTS conversation_members (
@@ -39,11 +58,11 @@ function createDatabase(databasePath) {
       ON conversation_members (user_id, conversation_id);
 
     CREATE TABLE IF NOT EXISTS messages (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
       sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 4000),
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      body TEXT NOT NULL CHECK (char_length(body) BETWEEN 1 AND 4000),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
     CREATE INDEX IF NOT EXISTS messages_by_conversation
@@ -53,141 +72,125 @@ function createDatabase(databasePath) {
       sid TEXT PRIMARY KEY,
       sess TEXT NOT NULL,
       user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-      expires INTEGER NOT NULL
+      expires BIGINT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions (expires);
+    CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (user_id);
 
     CREATE TABLE IF NOT EXISTS app_settings (
       setting_key TEXT PRIMARY KEY,
       setting_value TEXT NOT NULL,
-      updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
 
     CREATE TABLE IF NOT EXISTS message_reports (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      id SERIAL PRIMARY KEY,
       message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
       reporter_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      reason TEXT NOT NULL CHECK (length(reason) BETWEEN 1 AND 500),
+      reason TEXT NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 500),
       status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'dismissed')),
-      reviewed_at TEXT,
+      reviewed_at TIMESTAMPTZ,
       reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
-      created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       UNIQUE (message_id, reporter_id)
     );
 
     CREATE INDEX IF NOT EXISTS reports_by_status ON message_reports (status, created_at);
   `);
 
-  const userColumns = new Set(db.pragma("table_info(users)").map((column) => column.name));
-  if (!userColumns.has("role")) {
-    db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user' CHECK (role IN ('user', 'admin'))");
-  }
-  if (!userColumns.has("is_active")) {
-    db.exec("ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))");
-  }
-  if (!userColumns.has("email")) {
-    db.exec("ALTER TABLE users ADD COLUMN email TEXT");
-  }
-  if (!userColumns.has("email_verified")) {
-    db.exec("ALTER TABLE users ADD COLUMN email_verified INTEGER NOT NULL DEFAULT 1 CHECK (email_verified IN (0, 1))");
-  }
-  db.exec("CREATE UNIQUE INDEX IF NOT EXISTS users_by_email ON users (email COLLATE NOCASE) WHERE email IS NOT NULL");
-
-  const sessionColumns = new Set(db.pragma("table_info(sessions)").map((column) => column.name));
-  if (!sessionColumns.has("user_id")) {
-    db.exec("ALTER TABLE sessions ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE");
-  }
-  const backfillSessionUser = db.prepare(`
-    UPDATE sessions
-    SET user_id = ?
-    WHERE sid = ? AND user_id IS NULL
-      AND EXISTS (SELECT 1 FROM users WHERE id = ?)
+  await pool.query(`
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'user';
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS is_active INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified INTEGER NOT NULL DEFAULT 1;
+    ALTER TABLE sessions ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE CASCADE;
   `);
-  for (const row of db.prepare("SELECT sid, sess FROM sessions WHERE user_id IS NULL").all()) {
-    const sessionData = JSON.parse(row.sess);
-    if (Number.isSafeInteger(sessionData.userId) && sessionData.userId > 0) {
-      backfillSessionUser.run(sessionData.userId, row.sid, sessionData.userId);
-    }
-  }
-  db.exec("CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions (user_id)");
-  db.prepare(`
-    INSERT OR IGNORE INTO app_settings (setting_key, setting_value) VALUES
+
+  await pool.query(`
+    INSERT INTO app_settings (setting_key, setting_value)
+    VALUES
       ('registration_enabled', 'true'),
       ('max_message_length', '4000')
-  `).run();
-
-  return db;
+    ON CONFLICT (setting_key) DO NOTHING;
+  `);
 }
 
-class SQLiteSessionStore extends session.Store {
-  constructor(db) {
+class PgSessionStore extends session.Store {
+  constructor(pool) {
     super();
-    this.db = db;
-    this.getStatement = db.prepare("SELECT sess, expires FROM sessions WHERE sid = ?");
-    this.setStatement = db.prepare(`
-      INSERT INTO sessions (sid, sess, user_id, expires) VALUES (?, ?, ?, ?)
-      ON CONFLICT(sid) DO UPDATE SET
-        sess = excluded.sess,
-        user_id = excluded.user_id,
-        expires = excluded.expires
-    `);
-    this.touchStatement = db.prepare("UPDATE sessions SET user_id = ?, expires = ? WHERE sid = ?");
-    this.destroyStatement = db.prepare("DELETE FROM sessions WHERE sid = ?");
-    this.deleteExpiredStatement = db.prepare("DELETE FROM sessions WHERE expires <= ?");
+    this.pool = pool;
   }
 
-  get(sid, callback) {
+  async get(sid, callback) {
     try {
-      const row = this.getStatement.get(sid);
-      if (!row || row.expires <= Date.now()) {
-        this.destroyStatement.run(sid);
+      const { rows } = await this.pool.query(
+        "SELECT sess, expires FROM sessions WHERE sid = $1",
+        [sid]
+      );
+      const row = rows[0];
+      if (!row || Number(row.expires) <= Date.now()) {
+        await this.pool.query("DELETE FROM sessions WHERE sid = $1", [sid]);
         callback(null, null);
         return;
       }
-
       callback(null, JSON.parse(row.sess));
     } catch (error) {
       callback(error);
     }
   }
 
-  set(sid, sessionData, callback) {
+  async set(sid, sessionData, callback) {
     try {
       const expires = sessionData.cookie?.expires
         ? new Date(sessionData.cookie.expires).getTime()
         : Date.now() + 7 * 24 * 60 * 60 * 1000;
-      this.setStatement.run(sid, JSON.stringify(sessionData), sessionData.userId || null, expires);
+
+      await this.pool.query(
+        `
+          INSERT INTO sessions (sid, sess, user_id, expires)
+          VALUES ($1, $2, $3, $4)
+          ON CONFLICT (sid) DO UPDATE SET
+            sess = EXCLUDED.sess,
+            user_id = EXCLUDED.user_id,
+            expires = EXCLUDED.expires
+        `,
+        [sid, JSON.stringify(sessionData), sessionData.userId || null, expires]
+      );
       callback?.(null);
     } catch (error) {
       callback?.(error);
     }
   }
 
-  touch(sid, sessionData, callback) {
+  async touch(sid, sessionData, callback) {
     try {
       const expires = sessionData.cookie?.expires
         ? new Date(sessionData.cookie.expires).getTime()
         : Date.now() + 7 * 24 * 60 * 60 * 1000;
-      this.touchStatement.run(sessionData.userId || null, expires, sid);
+
+      await this.pool.query(
+        "UPDATE sessions SET user_id = $1, expires = $2 WHERE sid = $3",
+        [sessionData.userId || null, expires, sid]
+      );
       callback?.(null);
     } catch (error) {
       callback?.(error);
     }
   }
 
-  destroy(sid, callback) {
+  async destroy(sid, callback) {
     try {
-      this.destroyStatement.run(sid);
+      await this.pool.query("DELETE FROM sessions WHERE sid = $1", [sid]);
       callback?.(null);
     } catch (error) {
       callback?.(error);
     }
   }
 
-  clearExpiredSessions() {
-    this.deleteExpiredStatement.run(Date.now());
+  async clearExpiredSessions() {
+    await this.pool.query("DELETE FROM sessions WHERE expires <= $1", [Date.now()]);
   }
 }
 
-module.exports = { createDatabase, SQLiteSessionStore };
+module.exports = { createDatabase, initDatabase, PgSessionStore };

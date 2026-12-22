@@ -3,12 +3,12 @@ const { randomBytes } = require("node:crypto");
 const express = require("express");
 const session = require("express-session");
 const helmet = require("helmet");
-const { SQLiteSessionStore } = require("./db");
+const { PgSessionStore } = require("./db");
 const { createRouter } = require("./routes");
 
-function createApp(db, options = {}) {
+function createApp(pool, options = {}) {
   const app = express();
-  const sessionStore = new SQLiteSessionStore(db);
+  const sessionStore = new PgSessionStore(pool);
   const cspDirectives = helmet.contentSecurityPolicy.getDefaultDirectives();
   cspDirectives["connect-src"] = [
     "'self'",
@@ -55,7 +55,7 @@ function createApp(db, options = {}) {
   }));
   app.use(express.json({ limit: "16kb" }));
   app.use(sessionMiddleware);
-  app.use("/api", createRouter(db, options.mailer));
+  app.use("/api", createRouter(pool, options.mailer));
   app.get(["/admin", "/admin/"], (req, res) => {
     res.sendFile(path.resolve(__dirname, "..", "public", "admin.html"));
   });
